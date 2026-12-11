@@ -162,7 +162,7 @@ fn late_sac_failure_rolls_back_then_standby_funds_without_reapproval() {
     }
     token.mock_all_auths().transfer(
         &fixture.invitees[2],
-        &Address::generate(&fixture.env),
+        Address::generate(&fixture.env),
         &(PRICE + 1),
     );
     let before = fixture
