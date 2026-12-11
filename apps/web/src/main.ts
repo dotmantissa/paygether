@@ -1,352 +1,383 @@
+import '@fontsource-variable/dm-sans';
+import '@fontsource-variable/fraunces';
+import '@fontsource-variable/fraunces/wght-italic.css';
 import './style.css';
+
 import { rpc } from '@stellar/stellar-sdk';
-import {
-  ASSET_ID, ISSUER, RPC_URL, SEATS, assertTestnet, formatUnits, parseCatalog, readAllowance, readCheckout,
-  readTrustlines, verifyDeployment,
-} from '@paygether/checkout';
-import type { Checkout, Deployment } from '@paygether/checkout';
-import { findReceipt } from '@paygether/checkout/receipt';
-import type { VerifiedReceipt } from '@paygether/checkout/receipt';
+import { RPC_URL, lookupEvent, parseDeployment, previewRoster, readAllowance, readEvent, readPage, readTrustlines, verifyDeployment } from '@paygether/checkout';
+import type { EventSnapshot } from '@paygether/checkout';
+import { findReceipt, publishedEvent } from '@paygether/checkout/receipt';
 import { SubmissionError, hashOf, prepareAction, reconcile, sendOnce } from '@paygether/checkout/transactions';
 import type { Action, Pending, Prepared } from '@paygether/checkout/transactions';
-import { pendingKey, readPending, seatState } from './state.ts';
-import type { Availability } from './state.ts';
-import { connectWallet, signWithWallet } from './wallet.ts';
+import { formListing, manualRoster, parseRoute, pendingKey, readPending } from './state.ts';
+import { connectWallet, readWallet, signWithWallet } from './wallet.ts';
 import type { Wallet } from './wallet.ts';
+import { escape, eventDetail, eventLink, eventRow, explorer, icon, publishView, reviewView, short } from './views.ts';
+import type { Availability } from './views.ts';
 
-declare const __PAYGETHER_CATALOG__: unknown;
+declare const __PAYGETHER_DEPLOYMENT__: unknown;
 
 const element = <Node extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as Node;
-const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const escape = (text: string) => text.replace(/[&<>"']/g, (character) => entities[character]);
-const short = (address: string) => `${address.slice(0, 6)}…${address.slice(-5)}`;
-const amount = (units: bigint) => `${formatUnits(units)} test USDC`;
-const explorer = (hash: string) => `https://stellar.expert/explorer/testnet/tx/${hash}`;
-const linkFor = (id: string) => `?checkout=${encodeURIComponent(id)}`;
-const summary = (error: unknown) => error instanceof Error ? error.message.split('\n')[0] : 'Unexpected error.';
-const addressCode = (address: string) => `<code class="address">${escape(address)}</code>`;
+const main = element('main');
+const dialog = element<HTMLDialogElement>('review');
+const sign = element<HTMLButtonElement>('sign');
+const walletButton = element<HTMLButtonElement>('wallet');
+const deployment = parseDeployment(__PAYGETHER_DEPLOYMENT__);
+const server = new rpc.Server(import.meta.env.VITE_STELLAR_RPC_URL || RPC_URL, { timeout: 15_000 });
+const route = parseRoute(location.search);
+const message = (error: unknown) => error instanceof Error ? error.message.split('\n')[0] : 'Unexpected error. Try again.';
 
-const catalog = parseCatalog(__PAYGETHER_CATALOG__);
-const requested = new URLSearchParams(location.search).get('checkout');
-const deployment = requested === null ? catalog.checkouts[0] : catalog.checkouts.find(({ id }) => id === requested);
-const offers = element('offers');
-offers.innerHTML = catalog.checkouts.map(({ id, title }) =>
-  `<a href="${linkFor(id)}" ${id === deployment?.id ? 'aria-current="page"' : ''}>${escape(title)}</a>`).join('');
-offers.hidden = catalog.checkouts.length < 2 && Boolean(deployment);
+let wallet: Wallet | null = null;
+let event: EventSnapshot | null = null;
+let availability: Availability | null = null;
+let review: { action: Action; prepared: Prepared } | null = null;
+let verified: Promise<void> | null = null;
+let pending = readPending(localStorage, deployment.directory);
+let polling = false;
+let busy = false;
+let detailRevision = 0;
+let boardFilter = 'open';
+let boardCursor = 0;
+let boardErrors = 0;
+let boardEvents: EventSnapshot[] = [];
+let boardLoading = false;
+let receiptLinks = new Map<string, Promise<string>>();
+const selected = new Set<string>();
+
+function checkNetwork() {
+  verified ??= verifyDeployment(server, deployment).catch((error: unknown) => {
+    verified = null;
+    throw error;
+  });
+  return verified;
+}
 
 function notice(text: string, error = false) {
-  const region = element('notice');
-  region.textContent = text;
-  region.classList.toggle('error', error);
-  region.hidden = !text;
+  const node = element('notice');
+  node.textContent = text;
+  node.hidden = !text;
+  node.classList.toggle('error', error);
+  if (error && !dialog.open) node.scrollIntoView({ block: 'nearest' });
 }
 
-if (deployment) start(deployment);
-else {
-  element('stage').textContent = 'Checkout unavailable';
-  element('panel').setAttribute('aria-busy', 'false');
-  element('panel').innerHTML = '<h2>Unknown checkout link</h2><p>Open one of the verified Testnet checkouts. This link cannot request a signature.</p>';
+function walletLabel() {
+  walletButton.textContent = wallet ? short(wallet.address) : 'Connect wallet';
+  walletButton.title = wallet ? `${wallet.address}${wallet.testnet ? '' : ' · Switch to Testnet'}` : 'Connect a Varial wallet';
+  walletButton.setAttribute('aria-label', wallet ? `Check Varial wallet ${short(wallet.address)}` : 'Connect wallet');
 }
 
-function start(deployment: Deployment) {
-  const server = new rpc.Server(import.meta.env.VITE_STELLAR_RPC_URL || RPC_URL, { timeout: 20_000 });
-  const connect = element<HTMLButtonElement>('connect');
-  const dialog = element<HTMLDialogElement>('review');
-  const pendingRegion = element('pending');
-  const panel = element('panel');
-  const termsRegion = element('terms');
-  const receiptRegion = element('receipt');
-  const selected = new Set<string>();
-  const storageKey = pendingKey(deployment.id);
-  let checkout: Checkout | null = null;
-  let availability: Availability | null = null;
-  let receipt: VerifiedReceipt | null = null;
-  let wallet: Wallet | null = null;
-  let pending: Pending | null = null;
-  let storageError = false;
-  let working = false;
-  let checking = false;
-  let connecting = false;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let review: { action: Action; prepared: Prepared } | null = null;
-
-  element('title').textContent = deployment.title;
-  document.title = `${deployment.title} — PayGETHER`;
-
-  function loadPending() {
-    try {
-      pending = readPending(localStorage, deployment.id);
-      storageError = false;
-    } catch {
-      storageError = true;
-    }
+async function connect() {
+  if (walletButton.disabled) return wallet;
+  walletButton.disabled = true;
+  try {
+    wallet = await connectWallet();
+    walletLabel();
+    if (!wallet.testnet) notice('Switch Varial to Stellar Testnet, then check your wallet again.', true);
+    else notice('');
+    if (event) await loadDetail(false);
+    return wallet;
+  } finally {
+    walletButton.disabled = false;
   }
+}
 
-  function render() {
-    const focusId = document.activeElement?.id;
-    const blocked = working || pending !== null || storageError;
-    connect.disabled = connecting || working;
-    connect.hidden = !checkout;
-    connect.textContent = connecting ? 'Opening Varial…' : wallet ? `Varial · ${short(wallet.address)}` : 'Connect Varial';
-    panel.setAttribute('aria-busy', String(working));
-    pendingRegion.hidden = !pending && !storageError;
-    pendingRegion.innerHTML = storageError
-      ? '<strong>Transaction tracking unavailable.</strong> Restore browser storage and verify earlier transactions before signing.'
-      : pending ? `<strong>Pending / unknown.</strong> Don’t submit another transaction. <a href="${explorer(pending.hash)}" target="_blank" rel="noreferrer">View ${short(pending.hash)}</a> <button type="button" class="secondary" id="check" ${checking ? 'disabled' : ''}>${checking ? 'Checking…' : 'Check now'}</button>` : '';
-    if (!checkout) return;
+function boardView() {
+  const list = element('event-list');
+  const more = element<HTMLButtonElement>('more');
+  const visible = boardEvents.filter((entry) => boardFilter === 'all' || entry.status === 'Open');
+  const unavailable = boardErrors > 0 ? `<p class="small">${boardErrors} listing${boardErrors === 1 ? ' could' : 's could'} not be loaded. <button type="button" class="inline" data-action="reload-board">Try again</button>.</p>` : '';
+  list.innerHTML = visible.length ? `<ul class="event-list">${visible.map(eventRow).join('')}</ul>${unavailable}` : `
+    <div class="empty"><span class="mark">${icon('chair')}</span><div><h3>${boardEvents.length ? 'No open reservations on this page.' : 'The next room is yours to fill.'}</h3>
+    <p>${boardEvents.length ? 'See all events or load older listings if available.' : 'No events are listed yet. Publish the first workshop and share its link.'}</p></div>
+    ${boardEvents.length ? '' : '<a class="button outline" href="?create=1">List an event</a>'}</div>${unavailable}`;
+  more.hidden = boardCursor <= 1;
+  more.disabled = boardLoading;
+}
 
-    const { terms, funding, status, latestLedger } = checkout;
-    element('stage').textContent = status === 'Funded' ? 'Funded · 3 of 3 seats'
-      : status === 'Expired' ? 'Expired · no seat fees moved' : 'Open · 3 seats required';
-    element('stage').dataset.state = status.toLowerCase();
-    termsRegion.hidden = false;
-    termsRegion.innerHTML = `<h2 id="terms-title">Offer terms</h2><dl>
-      <div><dt>Seat price</dt><dd class="price">${amount(terms.seatPrice)}</dd></div>
-      <div><dt>Host and recipient</dt><dd>${addressCode(terms.host)}</dd></div>
-      <div><dt>First ineligible ledger</dt><dd><strong>${terms.cutoffLedger.toLocaleString('en-US')}</strong><small>Last checked at ledger ${latestLedger.toLocaleString('en-US')}</small></dd></div>
-    </dl><details><summary>Contract and asset IDs</summary>
-      <dl><div><dt>Checkout contract</dt><dd>${addressCode(deployment.id)}</dd></div>
-      <div><dt>USDC issuer</dt><dd>${addressCode(ISSUER)}</dd></div>
-      <div><dt>USDC asset contract</dt><dd>${addressCode(ASSET_ID)}</dd></div></dl></details>
-      <div class="buttons"><button type="button" class="secondary" id="share">Copy checkout link</button><button type="button" class="secondary" id="refresh" ${working ? 'disabled' : ''}>Refresh</button></div>`;
-
-    if (status !== 'Open') {
-      const label = wallet && terms.invitees.includes(wallet.address) ? seatState(checkout, wallet.address, null).label : '';
-      panel.innerHTML = `<h2>${label || (funding ? 'The cohort is funded' : 'Enrollment closed')}</h2><p>${funding
-        ? `${amount(funding.total)} paid directly to the host. This checkout cannot charge again.`
-        : 'The cutoff passed without a settlement. No seat fees moved and allowances have expired.'}</p>`;
-    } else if (!wallet) {
-      panel.innerHTML = '<h2>Check your invitation</h2><p>Connect Varial on Testnet to see your invitation or manage this checkout as the host.</p><p class="rule">Approval authorizes one seat fee until cutoff. It does not move funds now, reserve a balance, or guarantee a seat.</p>';
-    } else if (!wallet.testnet) {
-      panel.innerHTML = '<h2>Switch Varial to Testnet</h2><p>This checkout never signs on mainnet. Change the network in Varial, then reconnect.</p>';
-    } else if (wallet.address === terms.host) {
-      renderHost(checkout, blocked);
-    } else if (terms.invitees.includes(wallet.address)) {
-      const state = seatState(checkout, wallet.address, availability);
-      const enabled = !blocked && (state.approved || availability?.trustlines.get(wallet.address)?.authorized);
-      panel.innerHTML = `<h2>Your seat</h2><p class="status-label">${escape(state.label)}</p>
-        <p class="rule">Approval authorizes one seat fee until cutoff. It does not move funds now, reserve a balance, or guarantee a seat.</p>
-        <button type="button" id="attendee-action" ${enabled ? '' : 'disabled'}>${state.approved ? 'Review revocation' : 'Review approval'}</button>`;
-    } else {
-      panel.innerHTML = `<h2>This wallet isn’t invited</h2><p>Connect one of the four invited wallets. The invite list cannot be changed.</p>${addressCode(wallet.address)}`;
-    }
-
-    receiptRegion.hidden = !funding;
-    if (funding) {
-      const tx = receipt ? `<a class="address" href="${explorer(receipt.hash)}" target="_blank" rel="noreferrer">${receipt.hash}</a>`
-        : 'The funded record is live. The transaction events could not be verified from this RPC.';
-      receiptRegion.innerHTML = `<h2 id="receipt-title">Settlement receipt</h2>
-        <p>${receipt ? 'Three USDC transfers verified against the funded record.' : 'Contract state only.'}</p>
-        <dl><div><dt>Ledger</dt><dd>${funding.ledger.toLocaleString('en-US')}</dd></div><div><dt>Total</dt><dd>${amount(funding.total)}</dd></div>
-        <div><dt>Transaction hash</dt><dd>${tx}</dd></div></dl>
-        <h3>Funded wallets</h3><ol>${funding.attendees.map((attendee) => `<li>${addressCode(attendee)}</li>`).join('')}</ol>`;
-    }
-    if (focusId && document.activeElement === document.body) element(focusId)?.focus({ preventScroll: true });
+async function loadBoard(reset = false) {
+  if (boardLoading) return;
+  boardLoading = true;
+  if (reset) { boardCursor = 0; boardEvents = []; boardErrors = 0; }
+  const list = element('event-list');
+  const more = element<HTMLButtonElement>('more');
+  list.setAttribute('aria-busy', 'true');
+  more.disabled = true;
+  try {
+    await checkNetwork();
+    const refs = await readPage(server, deployment, boardCursor);
+    const result = await Promise.allSettled(refs.map((ref) => readEvent(server, ref)));
+    result.forEach((entry) => { if (entry.status === 'fulfilled') boardEvents.push(entry.value); else boardErrors++; });
+    boardCursor = refs.at(-1)?.number ?? 0;
+    boardView();
+  } catch (error) {
+    if (boardEvents.length) notice(message(error), true);
+    else list.innerHTML = `<div class="empty"><div><h3>Couldn’t read the event board.</h3><p>${escape(message(error))}</p></div><button class="button outline" type="button" data-action="reload-board">Retry</button></div>`;
+  } finally {
+    list.setAttribute('aria-busy', 'false');
+    boardLoading = false;
+    more.disabled = false;
   }
+}
 
-  function renderHost(current: Checkout, blocked: boolean) {
-    const { terms } = current;
-    const total = terms.seatPrice * BigInt(SEATS);
-    const hostLine = availability?.trustlines.get(terms.host);
-    const canReceive = Boolean(hostLine?.authorized && hostLine.receivable >= total);
-    for (const attendee of selected) if (!seatState(current, attendee, availability).eligible) selected.delete(attendee);
-    const rows = terms.invitees.map((attendee, index) => {
-      const state = seatState(current, attendee, availability);
-      const checked = selected.has(attendee);
-      const disabled = blocked || !state.eligible || (!checked && selected.size === SEATS);
-      return `<label class="invite"><input type="checkbox" id="invite-${index}" value="${attendee}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
-        <span>${addressCode(attendee)}<small>${escape(state.label)}</small></span></label>`;
-    }).join('');
-    panel.innerHTML = `<h2>Settle the workshop</h2><p>Select three approved wallets that can pay at the last check. Eligibility can change before settlement.</p>
-      <fieldset><legend>Invited wallets</legend>${rows}</fieldset>
-      <p class="rule"><strong>${selected.size} of ${SEATS} selected</strong> · ${amount(total)} to the host</p>
-      ${canReceive ? '' : '<p>The host needs an authorized USDC trustline with room for the full amount.</p>'}
-      <button type="button" id="host-action" ${blocked || !canReceive || selected.size !== SEATS ? 'disabled' : ''}>Review settlement</button>`;
-  }
-
-  async function refresh() {
-    try {
-      await verifyDeployment(server, deployment);
-      checkout = await readCheckout(server, deployment);
-      availability = null;
-      receipt = null;
-      if (checkout.status === 'Open') {
-        const { host, invitees } = checkout.terms;
-        const [trustlines, allowances] = await Promise.all([
-          readTrustlines(server, [host, ...invitees]),
-          Promise.all(invitees.map(async (attendee) => [attendee, await readAllowance(server, deployment, attendee)] as const)),
-        ]);
-        availability = { trustlines, allowances: new Map(allowances) };
-      } else if (checkout.funding) {
-        receipt = await findReceipt(server, deployment, checkout).catch(() => null);
-      }
-    } catch (error) {
-      checkout = null;
-      termsRegion.hidden = true;
-      receiptRegion.hidden = true;
-      element('stage').textContent = 'Live state unavailable';
-      element('stage').removeAttribute('data-state');
-      panel.innerHTML = `<h2>Couldn’t read this checkout</h2><p>${escape(summary(error))}</p>${deployment.settlementHash
-        ? `<p><a href="${explorer(deployment.settlementHash)}" target="_blank" rel="noreferrer">Historical Testnet receipt</a> (not verified live)</p>` : ''}
-        <button type="button" class="secondary" id="retry-read">Try again</button>`;
+function renderDetail() {
+  if (!event) return;
+  const snapshot = event;
+  main.innerHTML = eventDetail(snapshot, wallet, availability, selected);
+  document.title = `${snapshot.terms.listing.title} — PayGETHER`;
+  if (!snapshot.funding) return;
+  let receipt = receiptLinks.get(snapshot.id);
+  if (!receipt) {
+    receipt = findReceipt(server, snapshot).then(({ hash }) => hash).catch((error: unknown) => {
+      receiptLinks.delete(snapshot.id);
       throw error;
-    } finally {
-      render();
-    }
+    });
+    receiptLinks.set(snapshot.id, receipt);
   }
+  const link = element('receipt-link');
+  receipt.then((hash) => { link.innerHTML = `<a href="${explorer(hash)}" target="_blank" rel="noreferrer">View verified Testnet transaction ${icon('arrow')}</a>`; }, () => {
+    link.textContent = 'The on-chain funding record is available above. The RPC could not verify the transaction receipt.';
+  });
+}
 
-  async function checkPending(continuePolling = false) {
-    if (checking || !pending || storageError) return;
-    const current = pending;
-    checking = true;
-    render();
-    try {
-      await assertTestnet(server);
+async function loadDetail(refresh = true) {
+  if (route.view !== 'event') return;
+  const revision = ++detailRevision;
+  try {
+    await checkNetwork();
+    const ref = event ?? await lookupEvent(server, deployment, route.number);
+    if (!ref) throw new Error('This event is not registered in the current Testnet directory.');
+    const snapshot = refresh || !event ? await readEvent(server, ref) : event;
+    const current = wallet;
+    const booking = current?.testnet ? await Promise.all([
+      readTrustlines(server, [current.address]),
+      snapshot.reservations.includes(current.address) && !snapshot.funding?.attendees.includes(current.address)
+        ? readAllowance(server, snapshot, current.address) : Promise.resolve(null),
+    ]).then(([lines, allowance]) => ({ line: lines.get(current.address), allowance }), () => null) : null;
+    if (revision !== detailRevision) return;
+    event = snapshot;
+    availability = booking;
+    for (const address of selected) if (!snapshot.reservations.includes(address)) selected.delete(address);
+    renderDetail();
+  } catch (error) {
+    if (revision !== detailRevision) return;
+    if (event) notice(message(error), true);
+    else main.innerHTML = `<section class="page-heading"><a class="back" href="./#events">${icon('back')} All events</a>
+      <h1>Event unavailable</h1><p>${escape(message(error))}</p><button class="button outline" type="button" data-action="refresh">Try again</button></section>`;
+  }
+}
+
+function showPending() {
+  const node = element('pending');
+  node.hidden = !pending;
+  if (pending) node.innerHTML = `<div><strong>Waiting for Testnet</strong><p>Check this transaction before signing another. <a href="${explorer(pending.hash)}" target="_blank" rel="noreferrer">View hash</a></p></div><button class="button outline compact" id="check-pending" type="button">Check status</button>`;
+}
+
+function clearPending() {
+  pending = null;
+  localStorage.removeItem(pendingKey(deployment.directory));
+  showPending();
+}
+
+async function pollPending() {
+  if (!pending || polling) return;
+  const current = pending;
+  polling = true;
+  try {
+    await checkNetwork();
+    for (let attempt = 0; attempt < 24; attempt++) {
+      if (pending?.hash !== current.hash) return;
       const outcome = await reconcile(server, current);
       if (outcome.status === 'pending') {
-        if (continuePolling) pollTimer = setTimeout(() => void checkPending(true), 4_000);
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        continue;
+      }
+      clearPending();
+      if (outcome.status === 'confirmed') {
+        if (current.kind === 'publish') {
+          const result = publishedEvent(outcome.receipt, deployment);
+          location.assign(eventLink(result.number));
+          return;
+        }
+        const confirmed: Record<Exclude<Action['kind'], 'publish'>, string> = {
+          reserve: 'Reservation recorded. No USDC was charged.', revoke: 'Reservation withdrawn.',
+          draw: 'Draw order recorded. No USDC was charged.', cancel: 'Event cancelled. No USDC was charged.', settle: 'Settlement confirmed.',
+        };
+        notice(confirmed[current.kind]);
+      } else {
+        notice(outcome.status === 'failed' ? 'Testnet rejected the transaction. No seat payments moved.' : 'The transaction expired without confirmation.', true);
+      }
+      if (route.view === 'event') await loadDetail();
+      if (route.view === 'discover') await loadBoard(true);
+      return;
+    }
+  } catch (error) {
+    notice(message(error), true);
+  } finally {
+    polling = false;
+  }
+}
+
+async function preview(action: Action, snapshot: EventSnapshot | null) {
+  pending = readPending(localStorage, deployment.directory) ?? pending;
+  if (pending) throw new Error('Check the pending transaction before preparing another.');
+  const live = await readWallet();
+  if (!live.testnet) throw new Error('Switch Varial to Stellar Testnet before preparing a transaction.');
+  if (live.address !== wallet?.address) throw new Error('The active wallet changed. Reconnect and try again.');
+  await checkNetwork();
+  const prepared = await prepareAction(server, deployment, snapshot, action);
+  if (prepared.transaction.source !== live.address) throw new Error('This action belongs to a different wallet.');
+  review = { action, prepared };
+  element('review-details').innerHTML = `${reviewView(action, prepared, snapshot)}<p id="review-error" class="field-error" role="alert" hidden></p>`;
+  dialog.showModal();
+}
+
+async function signReviewed() {
+  const current = review;
+  if (!current || busy || sign.disabled) return;
+  sign.disabled = true;
+  const back = dialog.querySelector('form button') as HTMLButtonElement;
+  const errorNode = element('review-error');
+  back.disabled = true;
+  errorNode.hidden = true;
+  try {
+    if (pending || readPending(localStorage, deployment.directory)) throw new Error('Another transaction is already pending.');
+    if (Number((await server.getLatestLedger()).closeTime) >= current.prepared.maxTime) throw new Error('This review expired. Go back and prepare it again.');
+    const signed = await signWithWallet(current.prepared.transaction);
+    if (readPending(localStorage, deployment.directory)) throw new Error('Another transaction is already pending. Nothing was submitted.');
+    const record: Pending = { hash: hashOf(signed), firstLedger: current.prepared.latestLedger, maxTime: current.prepared.maxTime, kind: current.action.kind };
+    localStorage.setItem(pendingKey(deployment.directory), JSON.stringify(record));
+    pending = record;
+    showPending();
+    dialog.close();
+    notice('');
+    try {
+      await sendOnce(server, signed);
+    } catch (error) {
+      if (error instanceof SubmissionError) {
+        clearPending();
+        notice(message(error), true);
         return;
       }
-      if (readPending(localStorage, deployment.id)?.hash === current.hash) localStorage.removeItem(storageKey);
-      loadPending();
-      await refresh();
-      if (outcome.status === 'confirmed') notice('Transaction confirmed on Testnet.');
-      else if (outcome.status === 'failed') notice('Testnet recorded a failure. No seat fees moved; a network fee can apply.', true);
-      else notice('The signed transaction expired without inclusion. Refresh and review before trying again.');
-    } catch (error) {
-      notice(`Couldn’t check the saved transaction: ${summary(error)}`, true);
-    } finally {
-      checking = false;
-      render();
+      notice('The submission response was interrupted. Checking the original hash.', true);
     }
+    void pollPending();
+  } catch (error) {
+    errorNode.textContent = message(error);
+    errorNode.hidden = false;
+  } finally {
+    sign.disabled = false;
+    back.disabled = false;
   }
-
-  async function perform(work: () => Promise<void>, message = '') {
-    if (working) return;
-    working = true;
-    notice(message);
-    render();
-    try { await work(); } catch (error) { notice(summary(error), true); }
-    finally { working = false; render(); }
-  }
-
-  function openReview(action: Action) {
-    void perform(async () => {
-      loadPending();
-      if (pending || storageError || !wallet?.testnet) throw new Error('Check wallet and saved transaction status before signing.');
-      await refresh();
-      if (checkout?.status !== 'Open') throw new Error('This checkout is not open.');
-      const { terms } = checkout;
-      if (action.kind === 'settle') {
-        if (wallet.address !== terms.host || action.attendees.some((attendee) => !seatState(checkout!, attendee, availability).eligible)) {
-          throw new Error('A selected wallet can no longer pay. Refresh the roster and choose a replacement.');
-        }
-      } else if (wallet.address !== action.attendee) throw new Error('Reconnect the invited wallet.');
-      const prepared = await prepareAction(server, deployment, checkout, action);
-      if (prepared.transaction.source !== wallet.address) throw new Error('The active wallet cannot sign this action.');
-      review = { action, prepared };
-      const title = action.kind === 'settle' ? 'Settle three seats' : action.kind === 'approve' ? 'Approve one seat fee' : 'Revoke your approval';
-      const detail = action.kind === 'settle'
-        ? `<p>Transfer ${amount(terms.seatPrice)} from each wallet below, ${amount(terms.seatPrice * BigInt(SEATS))} in total, directly to the host.</p><ol>${action.attendees.map((attendee) => `<li>${addressCode(attendee)}</li>`).join('')}</ol>`
-        : action.kind === 'approve' ? `<p>Allow this checkout to charge up to ${amount(terms.seatPrice)} once, through ledger ${terms.cutoffLedger - 1}. No seat fee moves now.</p>`
-          : '<p>Set this checkout’s allowance to zero. This cannot reverse a settlement already confirmed.</p>';
-      element('review-title').textContent = title;
-      element('review-details').innerHTML = `${detail}<dl><div><dt>Host</dt><dd>${addressCode(terms.host)}</dd></div>
-        <div><dt>Checkout</dt><dd>${addressCode(deployment.id)}</dd></div><div><dt>Testnet fee</dt><dd>Up to ${formatUnits(BigInt(prepared.transaction.fee))} XLM</dd></div></dl>`;
-      notice('');
-      dialog.showModal();
-    }, 'Preparing the transaction on Testnet…');
-  }
-
-  element('cancel-review').addEventListener('click', () => { dialog.close(); review = null; });
-  element('sign').addEventListener('click', () => {
-    const current = review;
-    if (!current || working) return;
-    dialog.close();
-    review = null;
-    void perform(async () => {
-      loadPending();
-      if (pending || storageError) throw new Error('Resolve the saved transaction status before signing.');
-      const signed = await signWithWallet(current.prepared.transaction);
-      const send = async () => {
-        if (readPending(localStorage, deployment.id)) throw new Error('Another transaction is already tracked for this checkout.');
-        const tracked = { hash: hashOf(signed), firstLedger: current.prepared.latestLedger, maxTime: current.prepared.maxTime, kind: current.action.kind };
-        localStorage.setItem(storageKey, JSON.stringify(tracked));
-        loadPending();
-        render();
-        try {
-          await sendOnce(server, signed);
-        } catch (error) {
-          if (error instanceof SubmissionError) {
-            localStorage.removeItem(storageKey);
-            loadPending();
-            await refresh();
-            throw error;
-          }
-          notice('Submission status is unknown. Check the original hash before taking another action.', true);
-        }
-      };
-      if (navigator.locks) await navigator.locks.request(storageKey, send);
-      else await send();
-      void checkPending(true);
-    }, 'Waiting for Varial…');
-  });
-
-  connect.addEventListener('click', async () => {
-    if (connecting || working) return;
-    connecting = true;
-    notice('');
-    render();
-    try {
-      wallet = await connectWallet();
-      selected.clear();
-      await refresh();
-    } catch (error) {
-      wallet = null;
-      notice(summary(error), true);
-    } finally {
-      connecting = false;
-      render();
-    }
-  });
-
-  panel.addEventListener('change', (event) => {
-    const target = event.target;
-    if (!(target instanceof HTMLInputElement) || target.type !== 'checkbox') return;
-    if (target.checked && selected.size < SEATS) selected.add(target.value);
-    else selected.delete(target.value);
-    render();
-  });
-  panel.addEventListener('click', (event) => {
-    const id = (event.target as HTMLElement).id;
-    if (id === 'retry-read') void perform(refresh);
-    if (id === 'host-action') openReview({ kind: 'settle', attendees: [...selected] });
-    if (id === 'attendee-action' && wallet && checkout) {
-      openReview({ kind: checkout.approved.includes(wallet.address) ? 'revoke' : 'approve', attendee: wallet.address });
-    }
-  });
-  termsRegion.addEventListener('click', (event) => {
-    const id = (event.target as HTMLElement).id;
-    if (id === 'refresh') void perform(refresh);
-    if (id === 'share') {
-      const url = new URL(linkFor(deployment.id), location.href).href;
-      void navigator.clipboard?.writeText(url).then(() => notice('Verified checkout link copied.'), () => notice(url));
-      if (!navigator.clipboard) notice(url);
-    }
-  });
-  pendingRegion.addEventListener('click', (event) => {
-    if ((event.target as HTMLElement).id === 'check') {
-      clearTimeout(pollTimer);
-      void checkPending(true);
-    }
-  });
-  window.addEventListener('storage', (event) => {
-    if (event.key !== storageKey) return;
-    loadPending();
-    render();
-    void checkPending(true);
-  });
-  loadPending();
-  void perform(refresh);
-  void checkPending(true);
 }
+
+async function serialize(button: HTMLButtonElement, next: () => Promise<void>, errorHandler = (text: string) => notice(text, true)) {
+  if (busy) return;
+  busy = true;
+  button.disabled = true;
+  try { await next(); } catch (error) { errorHandler(message(error)); }
+  finally { button.disabled = false; busy = false; }
+}
+
+walletButton.addEventListener('click', () => void connect().catch((error: unknown) => notice(message(error), true)));
+sign.addEventListener('click', () => void signReviewed());
+dialog.addEventListener('cancel', (cancel) => { if (sign.disabled) cancel.preventDefault(); });
+dialog.addEventListener('close', () => { review = null; });
+element('pending').addEventListener('click', (click) => {
+  if ((click.target as HTMLElement).closest('#check-pending')) void pollPending();
+});
+addEventListener('storage', (change) => {
+  if (change.key !== pendingKey(deployment.directory)) return;
+  pending = readPending(localStorage, deployment.directory);
+  showPending();
+  if (pending) void pollPending();
+});
+
+main.addEventListener('submit', (submission) => {
+  const form = submission.target as HTMLFormElement;
+  if (form.id !== 'publish-form') return;
+  submission.preventDefault();
+  const error = element('publish-error');
+  error.hidden = true;
+  void serialize(form.querySelector('button[type="submit"]')!, async () => {
+    const listing = formListing(new FormData(form), Math.floor(Date.now() / 1000));
+    const current = wallet ?? await connect();
+    if (!current) throw new Error('Connect the organizer’s wallet to publish.');
+    await preview({ kind: 'publish', organizer: current.address, listing }, null);
+  }, (text) => { error.textContent = text; error.hidden = false; });
+});
+
+main.addEventListener('change', (change) => {
+  const input = change.target as HTMLInputElement;
+  if (!event || !input.dataset.reservation) return;
+  if (input.checked) selected.add(input.dataset.reservation); else selected.delete(input.dataset.reservation);
+  const { minimum, capacity } = event.terms.listing;
+  element('selected-count').textContent = `${selected.size} selected${selected.size > capacity ? ` · maximum ${capacity}` : ''}`;
+  element<HTMLButtonElement>('settle').disabled = selected.size < minimum || selected.size > capacity;
+});
+
+main.addEventListener('click', (click) => {
+  const button = (click.target as Element).closest<HTMLButtonElement>('button');
+  if (!button) return;
+  if (button.dataset.filter) {
+    boardFilter = button.dataset.filter;
+    for (const filter of main.querySelectorAll<HTMLButtonElement>('[data-filter]')) filter.setAttribute('aria-pressed', String(filter === button));
+    if (!boardLoading) boardView();
+    return;
+  }
+  const action = button.dataset.action;
+  if (!action || busy) return;
+  void serialize(button, async () => {
+    if (action === 'more' || action === 'reload-board') return loadBoard(action === 'reload-board');
+    if (action === 'refresh') { notice(''); return loadDetail(); }
+    if (action === 'connect') { await connect(); return; }
+    if (!event) return;
+    if (action === 'share') {
+      await navigator.clipboard.writeText(new URL(eventLink(event.number), location.href).href);
+      notice('Event link copied.');
+    } else if (action === 'select-all' || action === 'clear') {
+      selected.clear();
+      if (action === 'select-all') event.reservations.slice(0, event.terms.listing.capacity).forEach((address) => selected.add(address));
+      for (const input of main.querySelectorAll<HTMLInputElement>('[data-reservation]')) input.checked = selected.has(input.dataset.reservation!);
+      element('selected-count').textContent = `${selected.size} selected`;
+      element<HTMLButtonElement>('settle').disabled = selected.size < event.terms.listing.minimum;
+    } else if (action === 'reserve' || action === 'revoke') {
+      if (!wallet) throw new Error('Connect your wallet first.');
+      await preview({ kind: action, attendee: wallet.address }, await readEvent(server, event));
+    } else if (action === 'draw' || action === 'cancel') {
+      await preview({ kind: action }, await readEvent(server, event));
+    } else if (action === 'settle') {
+      const latest = await readEvent(server, event);
+      const attendees = latest.terms.listing.selection === 'Manual' ? manualRoster(latest, selected) : await previewRoster(server, latest);
+      if (attendees.length < latest.terms.listing.minimum) throw new Error('Fewer than the minimum number of eligible reservations remain.');
+      await preview({ kind: 'settle', attendees }, latest);
+    }
+  });
+});
+
+if (route.view === 'discover') {
+  main.append(element<HTMLTemplateElement>('discover').content.cloneNode(true));
+  element('explore-link').setAttribute('aria-current', 'page');
+  if (location.hash === '#events') element('events').scrollIntoView();
+  void loadBoard();
+  const scene = element('seat-scene');
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    void import('./scene.ts').then(({ mountScene }) => mountScene(scene, element('motion'))).catch(() => {});
+  }
+} else if (route.view === 'publish') {
+  element('publish-link').setAttribute('aria-current', 'page');
+  document.title = 'List an event — PayGETHER';
+  main.innerHTML = publishView();
+} else if (route.view === 'event') {
+  main.innerHTML = '<section class="page-heading" aria-busy="true"><h1>Loading event…</h1><p>Reading the organizer’s terms from Stellar Testnet.</p></section>';
+  void loadDetail();
+} else {
+  main.innerHTML = '<section class="page-heading"><h1>Invalid event link</h1><p>Open the exact link shared by the organizer, or <a href="./#events">browse events</a>.</p></section>';
+}
+
+void readWallet().then((current) => {
+  wallet ??= current;
+  walletLabel();
+  if (event) void loadDetail(false);
+}, () => {});
+showPending();
+if (pending) void pollPending();
