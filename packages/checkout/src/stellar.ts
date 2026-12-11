@@ -99,7 +99,7 @@ export function parseUnits(value: string): bigint {
   const match = /^(\d{1,12})(?:\.(\d{1,7}))?$/.exec(value.trim());
   if (!match) throw new Error('Enter a USDC amount with up to seven decimal places.');
   const units = BigInt(match[1]) * SCALE + BigInt((match[2] ?? '').padEnd(7, '0'));
-  if (units < 1n || units > MAX_PRICE) throw new Error('Enter a positive seat price within the USDC limit.');
+  if (units < 1n || units > MAX_PRICE) throw new Error('Enter a positive ticket price within the USDC limit.');
   return units;
 }
 
@@ -114,10 +114,10 @@ export function validateListing(listing: Listing, now?: number): Listing {
     throw new Error('Enter a title, location, and description within their size limits.');
   }
   if (!isNumber(listing.minimum) || !isNumber(listing.capacity) || listing.minimum > listing.capacity || listing.capacity > MAX_CAPACITY) {
-    throw new Error(`The minimum must be between 1 and capacity, with at most ${MAX_CAPACITY} seats.`);
+    throw new Error(`The minimum must be between 1 and capacity, with at most ${MAX_CAPACITY} tickets.`);
   }
   if (listing.seatPrice < 1n || listing.seatPrice > MAX_PRICE || !SELECTIONS.includes(listing.selection)) {
-    throw new Error('Enter a valid seat price and selection method.');
+    throw new Error('Enter a valid ticket price and selection method.');
   }
   if (!Number.isSafeInteger(listing.closesAt) || listing.closesAt < 1 || !Number.isSafeInteger(listing.startsAt)
     || listing.startsAt < listing.closesAt || (now !== undefined && (listing.closesAt - now < 60

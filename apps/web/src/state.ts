@@ -4,6 +4,26 @@ import type { Pending } from '@paygether/checkout/transactions';
 
 export type Route = { view: 'discover' | 'publish' | 'invalid' } | { view: 'event'; number: number };
 
+export interface EventFilters {
+  status: 'open' | 'all';
+  query: string;
+  dateRange: 'any' | 'week' | 'month';
+}
+
+const searchable = (text: string) => text.normalize('NFKD').replace(/(\p{Script=Latin})\p{M}+/gu, '$1').toLowerCase();
+
+export function filterEvents(events: EventSnapshot[], filters: EventFilters, now = Date.now() / 1000): EventSnapshot[] {
+  const words = searchable(filters.query).split(/\s+/u).filter(Boolean);
+  const latest = now + (filters.dateRange === 'week' ? 7 : 30) * 86_400;
+  return events.filter(({ status, terms: { listing } }) => {
+    if (filters.status === 'open' && status !== 'Open') return false;
+    if (filters.dateRange !== 'any' && (listing.startsAt < now || listing.startsAt > latest)) return false;
+    if (!words.length) return true;
+    const text = searchable(`${listing.title} ${listing.venue} ${listing.description}`);
+    return words.every((word) => text.includes(word));
+  });
+}
+
 export function parseRoute(query: string): Route {
   const params = new URLSearchParams(query);
   if (params.get('create') === '1') return { view: 'publish' };
@@ -16,7 +36,7 @@ export function parseRoute(query: string): Route {
 export function formListing(fields: Pick<FormData, 'get'>, now: number): Listing {
   const text = (name: string) => String(fields.get(name) ?? '').trim();
   const selection = SELECTIONS.find((value) => value === text('selection'));
-  if (!selection) throw new Error('Choose how seats will be selected.');
+  if (!selection) throw new Error('Choose how tickets will be selected.');
   return validateListing({ title: text('title'), description: text('description'), venue: text('venue'),
     startsAt: new Date(text('startsAt')).getTime() / 1000, closesAt: new Date(text('closesAt')).getTime() / 1000,
     seatPrice: parseUnits(text('price')), minimum: Number(text('minimum')), capacity: Number(text('capacity')), selection }, now);

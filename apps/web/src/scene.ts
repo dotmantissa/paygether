@@ -1,162 +1,295 @@
 import {
-  CircleGeometry, Color, CylinderGeometry, DirectionalLight, Group, HemisphereLight, Mesh, MeshBasicMaterial,
-  MeshStandardMaterial, OrthographicCamera, RingGeometry, Scene, WebGLRenderer,
+  CatmullRomCurve3, CircleGeometry, Color, CylinderGeometry, DirectionalLight, Group, HemisphereLight,
+  InstancedMesh, MathUtils, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, OrthographicCamera,
+  RingGeometry, Scene, TubeGeometry, Vector3, WebGLRenderer,
 } from 'three';
+import type { BufferGeometry, Material } from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
-const palette = ['#eb7b49', '#e9b47c', '#ffe3b6', '#de612f', '#d18b5b', '#ffb478', '#e27443', '#f5d6a9', '#b84932', '#f6a773'];
-const travel = [1.45, 0.85, 1.7, 0.65, 1.37, 0.8, 1.65, 0.95, 1.33, 1.06];
-const cycle = 13;
-const smooth = (value: number) => { const bounded = Math.min(1, Math.max(0, value)); return bounded * bounded * (3 - 2 * bounded); };
+const seats = [
+  { angle: -2.3, reserveAt: 2.4 },
+  { angle: -.85, reserveAt: 3.45 },
+  { angle: 2.38, reserveAt: 4.5 },
+  { angle: .77, reserveAt: 6.12 },
+];
+const minimum = 3;
+const reservationSpan = .64;
+const minimumAt = seats[minimum - 1].reserveAt + reservationSpan;
+const confirmAt = 8.15;
+const duration = 10.7;
+const phases = ['listed', 'reserved', 'ready', 'confirmed'];
+
+function ease(elapsed: number, start: number, span: number) {
+  const progress = MathUtils.clamp((elapsed - start) / span, 0, 1);
+  return progress * progress * (3 - 2 * progress);
+}
+
+function mesh<Geometry extends BufferGeometry, Surface extends Material>(
+  geometry: Geometry, surface: Surface, horizontal = 0, elevation = 0, depth = 0,
+) {
+  const item = new Mesh(geometry, surface);
+  item.position.set(horizontal, elevation, depth);
+  return item;
+}
+
+function buildBooking(world: Scene, bearing: number) {
+  const resources = new Set<BufferGeometry | Material>();
+  function keep<Resource extends BufferGeometry | Material>(resource: Resource) {
+    resources.add(resource);
+    return resource;
+  }
+  const box = (width: number, height: number, depth: number, radius: number) =>
+    keep(new RoundedBoxGeometry(width, height, depth, 2, radius));
+  const cylinder = (top: number, base: number, height: number, segments = 48) =>
+    keep(new CylinderGeometry(top, base, height, segments));
+  const matte = (color: string, roughness = .64) => keep(new MeshStandardMaterial({ color, roughness }));
+  const flat = (color: string) => keep(new MeshBasicMaterial({ color }));
+  const guide = flat('#d7c2aa');
+  const shadow = keep(new MeshBasicMaterial({ color: '#895f46', opacity: .12, transparent: true, depthWrite: false }));
+  const shadowGeometry = keep(new CircleGeometry(1, 32));
+  const settledColor = new Color('#177c6e');
+  const reservedColor = new Color('#d65d39');
+  const emptyColor = new Color('#e9ae65');
+  const offColor = new Color('#4c9580');
+  const amber = new Color('#fac272');
+  const confirmedMark = new Color('#b1ead2');
+
+  function floorShadow(horizontal: number, depth: number) {
+    const item = mesh(shadowGeometry, shadow, .07, .009, .08);
+    item.rotation.x = -Math.PI / 2;
+    item.scale.set(horizontal, depth, 1);
+    return item;
+  }
+
+  const ring = mesh(keep(new RingGeometry(2.26, 2.273, 80)), guide, 0, .002);
+  ring.rotation.x = -Math.PI / 2;
+  world.add(ring);
+  const dots = new InstancedMesh(keep(new CircleGeometry(.023, 8)), guide, 64);
+  const pose = new Object3D();
+  pose.rotation.x = -Math.PI / 2;
+  for (let index = 0; index < dots.count; index++) {
+    const angle = index / dots.count * Math.PI * 2;
+    pose.position.set(3.61 * Math.sin(angle), .004, 3.61 * Math.cos(angle));
+    pose.updateMatrix();
+    dots.setMatrixAt(index, pose.matrix);
+  }
+  world.add(dots);
+  const wavePaint = keep(new MeshBasicMaterial({ color: '#c57c3e', transparent: true, opacity: 0, depthWrite: false }));
+  const wave = mesh(keep(new RingGeometry(1.34, 1.37, 64)), wavePaint, 0, .022);
+  wave.rotation.x = -Math.PI / 2;
+  world.add(wave);
+
+  const facing = new Vector3(Math.sin(bearing), 0, Math.cos(bearing));
+  const lateral = new Vector3(facing.z, 0, -facing.x);
+  const table = new Group();
+  const oak = matte('#c6925f');
+  table.add(floorShadow(1.24, 1.13), mesh(cylinder(.49, .58, .11), oak, 0, .055),
+    mesh(cylinder(.33, .39, .49), oak, 0, .31), mesh(cylinder(1.25, 1.23, .17), matte('#edc489'), 0, .63));
+  const ticket = new Group();
+  ticket.position.copy(facing).multiplyScalar(-.37);
+  ticket.rotation.y = bearing;
+  ticket.add(mesh(box(1.65, 1.11, .145, .073), matte('#23776b'), 0, .555));
+  const ticketInk = flat('#fff1d2');
+  ticket.add(mesh(box(.29, .21, .033, .036), flat('#f5bb76'), -.52, .795, .077),
+    mesh(box(.83, .05, .018, .018), ticketInk, .16, .85, .08),
+    mesh(box(.61, .04, .018, .018), ticketInk, .05, .71, .08));
+  const notch = box(.35, .153, .027, .044);
+  const slots = Array.from({ length: minimum }, (_, index) => {
+    const slot = mesh(notch, flat('#4c9580'), (index - 1) * .44, .295, .08);
+    ticket.add(slot);
+    return slot;
+  });
+  table.add(ticket);
+  world.add(table);
+
+  const cushion = box(.88, .19, .82, .082);
+  const back = box(.88, .51, .15, .066);
+  const leg = box(.085, .49, .085, .028);
+  const rail = box(.083, .55, .083, .028);
+  const frameWood = matte('#936149');
+  const edge = cylinder(.26, .26, .081, 36);
+  const face = cylinder(.218, .218, .014, 36);
+  const rim = matte('#3f9c83', .46);
+  const mint = matte('#b8e3cc', .48);
+  const coinInk = flat('#175b50');
+  const dollar = keep(new TubeGeometry(new CatmullRomCurve3([
+    new Vector3(.099, .054, -.083), new Vector3(-.022, .054, -.111), new Vector3(-.082, .054, -.061),
+    new Vector3(-.023, .054, -.013), new Vector3(.082, .054, .035), new Vector3(.058, .054, .092), new Vector3(-.09, .054, .108),
+  ]), 24, .013, 6, false));
+  const dollarStem = box(.021, .02, .274, .007);
+  const guests = seats.map(({ angle, reserveAt }, index) => {
+    const chair = new Group();
+    const surface = matte('#e9ae65');
+    const backrest = mesh(back, surface, 0, .976, -.345);
+    backrest.rotation.x = .14;
+    chair.add(floorShadow(.56, .46), mesh(cushion, surface, 0, .526), backrest);
+    for (const side of [-1, 1]) {
+      for (const end of [-1, 1]) {
+        const support = mesh(leg, frameWood, side * .337, .246, end * .315);
+        support.rotation.z = side * .078;
+        support.rotation.x = -end * .06;
+        chair.add(support);
+      }
+      chair.add(mesh(rail, frameWood, side * .325, .704, -.34));
+    }
+    const direction = new Vector3(Math.sin(angle + bearing), 0, Math.cos(angle + bearing));
+    chair.rotation.y = angle + bearing + Math.PI;
+    const coin = new Group();
+    coin.rotation.y = bearing;
+    coin.add(mesh(edge, rim), mesh(face, mint, 0, .044), mesh(dollar, coinInk), mesh(dollarStem, coinInk, 0, .055));
+    const wallet = direction.clone().multiplyScalar(3.60);
+    const payout = facing.clone().multiplyScalar(.71 + .08 * (index % 2)).addScaledVector(lateral, (index - 1) * .51);
+    world.add(chair, coin);
+    return { chair, surface, coin, direction, wallet, payout, reserveAt };
+  });
+
+  return {
+    update(elapsed: number) {
+      const confirms = ease(elapsed, confirmAt + .35, .94);
+      const pulse = MathUtils.clamp((elapsed - minimumAt) / .82, 0, 1);
+      wave.scale.setScalar(1 + pulse * .62);
+      wavePaint.opacity = .55 * Math.sin(Math.PI * pulse) * (1 - pulse);
+      ticket.position.y = .715 + .12 * (1 - ease(elapsed, 0, .92));
+      slots.forEach((slot, index) => {
+        slot.material.color.copy(offColor).lerp(amber, ease(elapsed, seats[index].reserveAt, reservationSpan)).lerp(confirmedMark, confirms);
+      });
+      guests.forEach(({ chair, surface, coin, direction, wallet, payout, reserveAt }, index) => {
+        const reserved = ease(elapsed, reserveAt, reservationSpan);
+        const selected = index < minimum;
+        const transferred = selected ? ease(elapsed, confirmAt + .35 + index * .16, 1.23) : 0;
+        const radius = 2.74 - .40 * reserved + (selected ? -.09 : .44) * confirms;
+        chair.position.copy(direction).multiplyScalar(radius);
+        surface.color.copy(emptyColor).lerp(reservedColor, reserved).lerp(settledColor, selected ? confirms : 0);
+        coin.position.lerpVectors(wallet, payout, transferred);
+        coin.position.y = MathUtils.lerp(.059, .762, transferred) + .18 * Math.sin(Math.PI * reserved) + .88 * Math.sin(Math.PI * transferred);
+        coin.rotation.z = .38 * Math.sin(Math.PI * transferred);
+      });
+    },
+    dispose() {
+      dots.dispose();
+      resources.forEach((resource) => resource.dispose());
+    },
+  };
+}
 
 export function mountScene(container: HTMLElement, toggle: HTMLButtonElement) {
   const preference = matchMedia('(prefers-reduced-motion: reduce)');
-  if (preference.matches) return;
+  const figure = container.closest('.hero-art');
+  if (preference.matches || !figure) return;
+  const captions = figure.querySelectorAll<HTMLElement>('[data-booking-step]');
+  const track = figure.querySelectorAll('.art-track span');
   const renderer = new WebGLRenderer({ alpha: true, antialias: true, powerPreference: 'low-power' });
-  renderer.setClearColor(0x000000, 0);
+  renderer.setClearAlpha(0);
   renderer.setPixelRatio(Math.min(devicePixelRatio, 1.6));
-
-  const scene = new Scene();
+  const world = new Scene();
   const camera = new OrthographicCamera();
-  camera.position.set(7.8, 8.5, 11);
-  camera.lookAt(0, 0.2, 0);
-  camera.near = 0.1;
+  camera.position.set(7.8, 8.8, 11.6);
+  camera.lookAt(0, .36, 0);
+  camera.near = .1;
   camera.far = 60;
-  scene.add(new HemisphereLight('#fff0d7', '#463027', 2.45));
-  const key = new DirectionalLight('#ffe5b8', 3.18);
-  key.position.set(-5, 10, 4);
-  scene.add(key);
-  const rim = new DirectionalLight('#f6a16d', 1.2);
-  rim.position.set(5, 2, -5);
-  scene.add(rim);
+  world.add(new HemisphereLight('#fff6e6', '#c4a492', 1.65));
+  const key = new DirectionalLight('#fff4dd', 2.25);
+  key.position.set(-4, 8, 5);
+  const rim = new DirectionalLight('#ddfcf6', .84);
+  rim.position.set(5, 3, -5);
+  world.add(key, rim);
+  const booking = buildBooking(world, Math.atan2(camera.position.x, camera.position.z));
 
-  const platformGeometry = new CylinderGeometry(2.5, 2.58, 0.12, 80);
-  const platformMaterial = new MeshStandardMaterial({ color: '#513631', roughness: 0.93 });
-  const platform = new Mesh(platformGeometry, platformMaterial);
-  platform.position.y = -0.07;
-  scene.add(platform);
-
-  const layout = new Group();
-  layout.position.y = 0.004;
-  layout.rotation.x = -Math.PI / 2;
-  scene.add(layout);
-  const lines = new MeshBasicMaterial({ color: '#795146', transparent: true, opacity: 0.75 });
-  const rings = [new RingGeometry(1.01, 1.022, 80), new RingGeometry(2.37, 2.385, 100), new RingGeometry(4.52, 4.535, 100)];
-  rings.forEach((geometry) => layout.add(new Mesh(geometry, lines)));
-  const markGeometry = new CircleGeometry(0.025, 9);
-  const marks = new MeshBasicMaterial({ color: '#d09b78', transparent: true, opacity: 0.55 });
-  for (let index = 0; index < 42; index++) {
-    const angle = index * Math.PI * 2 / 42;
-    const dot = new Mesh(markGeometry, marks);
-    dot.position.set(3.62 * Math.sin(angle), 3.62 * Math.cos(angle), 0);
-    layout.add(dot);
-  }
-
-  const seatGeometry = new RoundedBoxGeometry(0.72, 0.16, 0.69, 3, 0.075);
-  const backGeometry = new RoundedBoxGeometry(0.69, 0.47, 0.13, 3, 0.062);
-  const legGeometry = new RoundedBoxGeometry(0.055, 0.47, 0.055, 2, 0.02);
-  const railGeometry = new RoundedBoxGeometry(0.055, 0.49, 0.055, 2, 0.02);
-  const shadowGeometry = new CircleGeometry(0.54, 24);
-  const hardware = new MeshStandardMaterial({ color: '#59332b', metalness: 0.26, roughness: 0.42 });
-  const materials = palette.map((color) => new MeshStandardMaterial({ color: new Color(color), roughness: 0.55 }));
-  const shadowMaterial = new MeshBasicMaterial({ color: '#271b18', transparent: true, opacity: 0.55, depthWrite: false });
-
-  const chairs = materials.map((material) => {
-    const chair = new Group();
-    const seat = new Mesh(seatGeometry, material);
-    seat.position.y = 0.49;
-    const back = new Mesh(backGeometry, material);
-    back.position.set(0, 0.97, -0.29);
-    back.rotation.x = 0.12;
-    chair.add(seat, back);
-    for (const side of [-1, 1]) {
-      for (const front of [-1, 1]) {
-        const leg = new Mesh(legGeometry, hardware);
-        leg.position.set(side * 0.273, 0.246, front * 0.245);
-        leg.rotation.z = side * 0.08;
-        leg.rotation.x = -front * 0.08;
-        chair.add(leg);
-      }
-      const rail = new Mesh(railGeometry, hardware);
-      rail.position.set(side * 0.23, 0.67, -0.293);
-      chair.add(rail);
-    }
-    const shadow = new Mesh(shadowGeometry, shadowMaterial);
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.011;
-    shadow.scale.set(1.15, 0.72, 1);
-    chair.add(shadow);
-    scene.add(chair);
-    return chair;
-  });
-
-  let elapsed = 1.55;
+  let elapsed = 0;
+  let phase = -1;
   let previous = 0;
   let frame = 0;
-  let inView = true;
+  let inView = false;
   let paused = false;
+  let disposed = false;
+
+  function describe(index: number) {
+    if (index === phase) return;
+    phase = index;
+    captions.forEach((caption) => caption.classList.toggle('is-current', caption.dataset.bookingStep === (phases[index] ?? 'static')));
+    track.forEach((segment, position) => {
+      segment.classList.toggle('is-complete', position < index);
+      segment.classList.toggle('is-current', position === index);
+    });
+  }
 
   function draw() {
-    const phase = elapsed % cycle;
-    chairs.forEach((chair, index) => {
-      const joined = preference.matches ? 1 : smooth((phase - index * 0.17) / 3.75) * (1 - smooth((phase - 9.8 - index * 0.065) / 2.35));
-      const angle = index * Math.PI * 2 / chairs.length + (1 - joined) * Math.sin(index * 9.3) * 0.24;
-      const radius = 2.59 + (1 - joined) * travel[index];
-      chair.position.set(Math.sin(angle) * radius, 0, Math.cos(angle) * radius);
-      chair.rotation.y = angle + Math.PI + (1 - joined) * Math.sin(index * 3.6 + 1) * 0.55;
-    });
-    renderer.render(scene, camera);
+    booking.update(elapsed);
+    describe(elapsed >= confirmAt ? 3 : elapsed >= minimumAt ? 2 : elapsed >= seats[0].reserveAt ? 1 : 0);
+    renderer.render(world, camera);
   }
 
   function tick(time: number) {
     if (!previous || time - previous >= 1000 / 31) {
-      elapsed += previous ? Math.min((time - previous) / 1000, 0.08) : 0;
+      elapsed = Math.min(duration, elapsed + (previous ? Math.min((time - previous) / 1000, .1) : 0));
       previous = time;
       draw();
     }
-    frame = requestAnimationFrame(tick);
+    if (elapsed < duration) frame = requestAnimationFrame(tick);
+    else { frame = 0; playback(); }
   }
 
   function playback() {
-    const running = !paused && !preference.matches && inView && !document.hidden;
+    if (disposed) return;
+    const running = elapsed < duration && !paused && !preference.matches && inView && !document.hidden;
     if (running && !frame) { previous = 0; frame = requestAnimationFrame(tick); }
     else if (!running && frame) { cancelAnimationFrame(frame); frame = 0; }
     toggle.hidden = preference.matches;
-    toggle.textContent = paused ? 'Play motion' : 'Pause motion';
-    toggle.setAttribute('aria-pressed', String(paused));
+    toggle.textContent = elapsed >= duration ? 'Replay motion' : paused ? 'Play motion' : 'Pause motion';
   }
 
   function resize() {
+    if (disposed) return;
     const { clientWidth: width, clientHeight: height } = container;
     if (width === 0 || height === 0) return;
     const aspect = width / height;
-    const vertical = Math.max(8.4, 10.2 / aspect);
+    const vertical = Math.max(4.7, 8.15 / aspect);
     camera.left = -vertical * aspect / 2;
     camera.right = vertical * aspect / 2;
     camera.top = vertical / 2;
     camera.bottom = -vertical / 2;
     camera.updateProjectionMatrix();
     renderer.setSize(width, height, false);
-    draw();
+    if (!preference.matches) draw();
   }
 
-  function onToggle() { paused = !paused; playback(); }
-  function onPreference() { draw(); playback(); }
+  function onToggle() {
+    if (elapsed >= duration) { elapsed = 0; paused = false; draw(); }
+    else paused = !paused;
+    playback();
+  }
+
+  function onPreference() {
+    container.classList.toggle('scene-ready', !preference.matches);
+    if (preference.matches) describe(-1);
+    else draw();
+    playback();
+  }
+
+  function onPageHide(event: PageTransitionEvent) { if (!event.persisted) dispose(); }
   const size = new ResizeObserver(resize);
-  const visibility = new IntersectionObserver(([visible]) => { inView = visible.isIntersecting; playback(); });
+  const visibility = new IntersectionObserver(([entry]) => {
+    inView = entry.intersectionRatio >= .15;
+    playback();
+  }, { threshold: .15 });
 
   function dispose() {
+    if (disposed) return;
+    disposed = true;
     cancelAnimationFrame(frame);
     size.disconnect();
     visibility.disconnect();
     toggle.removeEventListener('click', onToggle);
     preference.removeEventListener('change', onPreference);
     document.removeEventListener('visibilitychange', playback);
-    for (const geometry of [platformGeometry, markGeometry, seatGeometry, backGeometry, legGeometry, railGeometry, shadowGeometry, ...rings]) geometry.dispose();
-    for (const material of [platformMaterial, lines, marks, hardware, shadowMaterial, ...materials]) material.dispose();
+    removeEventListener('pagehide', onPageHide);
+    renderer.domElement.removeEventListener('webglcontextlost', dispose);
+    booking.dispose();
     renderer.dispose();
+    if (!renderer.getContext().isContextLost()) renderer.forceContextLoss();
     renderer.domElement.remove();
     container.classList.remove('scene-ready');
+    describe(-1);
     toggle.hidden = true;
   }
 
@@ -169,6 +302,7 @@ export function mountScene(container: HTMLElement, toggle: HTMLButtonElement) {
   preference.addEventListener('change', onPreference);
   document.addEventListener('visibilitychange', playback);
   renderer.domElement.addEventListener('webglcontextlost', dispose, { once: true });
-  addEventListener('pagehide', (event) => { if (!event.persisted) dispose(); }, { once: true });
+  addEventListener('pagehide', onPageHide);
   playback();
+  return dispose;
 }

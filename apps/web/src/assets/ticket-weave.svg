@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+  <defs>
+    <g id="diamond">
+      <path d="M7 -60 60 -7 M60 7 7 60 M-7 60 -60 7 M-60 -7 -7 -60"/>
+      <path d="M0 -51 51 0 0 51 -51 0Z" stroke-opacity=".72"/>
+      <rect x="-15" y="-15" width="30" height="30" stroke-opacity=".72"/>
+    </g>
+    <g id="clasp">
+      <rect x="-12" y="-12" width="24" height="24"/>
+      <path d="M0 -6 6 0 0 6 -6 0Z" stroke-opacity=".72"/>
+    </g>
+  </defs>
+  <g fill="none" stroke="#ad8563" stroke-width="1.6" stroke-linejoin="round">
+    <use href="#diamond" x="72" y="72"/>
+    <use href="#diamond"/>
+    <use href="#diamond" x="144"/>
+    <use href="#diamond" y="144"/>
+    <use href="#diamond" x="144" y="144"/>
+    <use href="#clasp" x="72"/>
+    <use href="#clasp" x="72" y="144"/>
+    <use href="#clasp" y="72"/>
+    <use href="#clasp" x="144" y="72"/>
+  </g>
+</svg>
