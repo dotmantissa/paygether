@@ -1,11 +1,14 @@
 import {
-  Address, BASE_FEE, Contract, Keypair, Transaction, TransactionBuilder,
+  Account, Address, BASE_FEE, Contract, Keypair, Transaction, TransactionBuilder,
   nativeToScVal, rpc, xdr,
 } from '@stellar/stellar-sdk';
-import { ASSET_ID, NETWORK, SEATS, addressesXdr } from './stellar.ts';
-import type { Checkout, Deployment, Terms } from './stellar.ts';
+import { ASSET_ID, NETWORK, addressXdr, addressesXdr, isWallet, listingXdr, validateListing } from './stellar.ts';
+import type { Deployment, EventSnapshot, Listing } from './stellar.ts';
 
-export type Action = { kind: 'approve' | 'revoke'; attendee: string } | { kind: 'settle'; attendees: string[] };
+export type Action = { kind: 'publish'; organizer: string; listing: Listing }
+  | { kind: 'reserve' | 'revoke'; attendee: string }
+  | { kind: 'draw' | 'cancel' }
+  | { kind: 'settle'; attendees: string[] };
 
 export interface Prepared {
   transaction: Transaction;
@@ -33,7 +36,6 @@ export function hashOf(transaction: Transaction): string {
   return Array.from(transaction.hash(), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-const addressVal = (address: string) => Address.fromString(address).toScVal();
 const contractFn = (id: string, method: string, args: xdr.ScVal[]) => new xdr.InvokeContractArgs({
   contractAddress: Address.fromString(id).toScAddress(), functionName: method, args,
 });
@@ -44,28 +46,41 @@ function invocation(fn: xdr.InvokeContractArgs, subInvocations: xdr.SorobanAutho
   });
 }
 
-function actionSpec(deployment: Deployment, terms: Terms, action: Action) {
-  if (action.kind === 'settle') {
-    if (action.attendees.length !== SEATS || new Set(action.attendees).size !== SEATS
-      || !action.attendees.every((attendee) => terms.invitees.includes(attendee))) {
-      throw new Error('Select three distinct invited wallets.');
-    }
-    const args = [addressesXdr(action.attendees)];
-    return { source: terms.host, method: 'settle', args, children: [] };
+function actionSpec(deployment: Deployment, event: EventSnapshot | null, action: Action) {
+  if (action.kind === 'publish') {
+    if (!isWallet(action.organizer)) throw new Error('A Stellar account is required to publish.');
+    return { target: deployment.directory, source: action.organizer, method: 'publish',
+      args: [addressXdr(action.organizer), listingXdr(action.listing)], children: [] };
   }
-  if (!terms.invitees.includes(action.attendee)) throw new Error('This wallet is not invited.');
-  const args = [addressVal(action.attendee)];
+  if (!event) throw new Error('An event is required for this action.');
+  const { terms, id: target, reservations } = event;
+  const { minimum, capacity, seatPrice } = terms.listing;
+  if (action.kind === 'settle') {
+    if (action.attendees.length < minimum || action.attendees.length > capacity
+      || new Set(action.attendees).size !== action.attendees.length
+      || !action.attendees.every((attendee) => reservations.includes(attendee))) {
+      throw new Error(`Select between ${minimum} and ${capacity} distinct reserved wallets.`);
+    }
+    return { target, source: terms.organizer, method: 'settle', args: [addressesXdr(action.attendees)], children: [] };
+  }
+  if (action.kind === 'draw' || action.kind === 'cancel') {
+    return { target, source: terms.organizer, method: action.kind, args: [], children: [] };
+  }
+  if (!('attendee' in action) || !isWallet(action.attendee) || action.attendee === terms.organizer) {
+    throw new Error('A valid attendee wallet is required.');
+  }
+  const args = [addressXdr(action.attendee)];
   const children = [invocation(contractFn(ASSET_ID, 'approve', [
-    ...args, addressVal(deployment.id),
-    nativeToScVal(action.kind === 'approve' ? terms.seatPrice : 0n, { type: 'i128' }),
+    ...args, addressXdr(target),
+    nativeToScVal(action.kind === 'reserve' ? seatPrice : 0n, { type: 'i128' }),
     xdr.ScVal.scvU32(terms.cutoffLedger - 1),
   ]))];
-  return { source: action.attendee, method: action.kind === 'approve' ? 'approve_seat' : 'revoke_seat', args, children };
+  return { target, source: action.attendee, method: action.kind, args, children };
 }
 
-export function validatePrepared(transaction: Transaction, deployment: Deployment, terms: Terms, action: Action): void {
-  const { source, method, args, children } = actionSpec(deployment, terms, action);
-  const fn = contractFn(deployment.id, method, args);
+export function validatePrepared(transaction: Transaction, deployment: Deployment, event: EventSnapshot | null, action: Action): void {
+  const { target, source, method, args, children } = actionSpec(deployment, event, action);
+  const fn = contractFn(target, method, args);
   const [operation] = transaction.operations;
   if (transaction.networkPassphrase !== NETWORK || transaction.source !== source || transaction.operations.length !== 1
     || operation?.type !== 'invokeHostFunction' || operation.source !== undefined
@@ -77,7 +92,18 @@ export function validatePrepared(transaction: Transaction, deployment: Deploymen
 }
 
 export function simulationResult(simulation: rpc.Api.SimulateTransactionResponse) {
-  if (rpc.Api.isSimulationError(simulation)) throw new PreflightError(simulation.error);
+  if (rpc.Api.isSimulationError(simulation)) {
+    const messages: Record<string, string> = {
+      101: 'The listing is invalid.', 102: 'The booking window no longer satisfies the deadline rules.',
+      105: 'This action is no longer open.', 106: 'This wallet must be eligible and have an authorized USDC trustline.',
+      107: 'This wallet already has a reservation.', 108: 'This wallet has no unpaid reservation.',
+      109: 'The reservation pool is full.', 110: 'The reviewed roster is not valid.',
+      111: 'The minimum enrollment has not been reached.', 112: 'This action is unavailable in the current selection mode.',
+      113: 'The eligible roster changed. Refresh and review it again.', 114: 'This wallet needs an authorized trustline and enough test USDC.',
+    };
+    const code = /Error\(Contract, #(\d+)\)/.exec(simulation.error)?.[1];
+    throw new PreflightError((code && messages[code]) || 'Testnet preflight failed. Check the wallet balance, trustline, and event state before retrying.');
+  }
   if (rpc.Api.isSimulationRestore(simulation)) {
     throw new PreflightError('Archived state must be restored before this action can be signed.');
   }
@@ -85,28 +111,31 @@ export function simulationResult(simulation: rpc.Api.SimulateTransactionResponse
   return simulation.result;
 }
 
-export async function prepareAction(server: rpc.Server, deployment: Deployment, checkout: Checkout, action: Action): Promise<Prepared> {
-  const { source, method, args } = actionSpec(deployment, checkout.terms, action);
+export async function prepareAction(server: rpc.Server, deployment: Deployment, event: EventSnapshot | null, action: Action): Promise<Prepared> {
+  const { target, source, method, args } = actionSpec(deployment, event, action);
   const accountId = Keypair.fromPublicKey(source).xdrAccountId();
-  const [account, close, { entries }] = await Promise.all([
-    server.getAccount(source), server.getLatestLedger(),
-    server.getLedgerEntries(xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId }))),
-  ]);
-  const maxTime = Number(close.closeTime) + 180;
-  if (!Number.isSafeInteger(maxTime)) throw new Error('Testnet returned an invalid ledger time.');
-  const draft = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
-    .addOperation(new Contract(deployment.id).call(method, ...args))
-    .setTimebounds(0, maxTime)
-    .setLedgerbounds(0, checkout.terms.cutoffLedger - 1)
-    .build();
+  const key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId }));
+  const [close, { entries }] = await Promise.all([server.getLatestLedger(), server.getLedgerEntries(key)]);
+  const entry = entries.find((item) => item.key.equals(key))?.val;
+  if (entry?.type !== 'account') throw new PreflightError('This wallet has no funded Testnet XLM account.');
+  const balance = entry.value;
+  const account = new Account(source, balance.seqNum.toString());
+  const now = Number(close.closeTime);
+  if (!Number.isSafeInteger(now)) throw new Error('Testnet returned an invalid ledger time.');
+  if (action.kind === 'publish') validateListing(action.listing, now);
+  const activeTerms = event && action.kind !== 'revoke' && action.kind !== 'publish' ? event.terms : null;
+  const maxTime = activeTerms ? Math.min(now + 180, activeTerms.listing.closesAt - 1) : now + 180;
+  if (maxTime <= now) throw new PreflightError('The booking deadline has arrived. Refresh the event.');
+  const builder = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
+    .addOperation(new Contract(target).call(method, ...args)).setTimebounds(0, maxTime);
+  if (activeTerms) builder.setLedgerbounds(0, activeTerms.cutoffLedger - 1);
+  const draft = builder.build();
   const simulation = await server.simulateTransaction(draft);
   simulationResult(simulation);
   const transaction = rpc.assembleTransaction(draft, simulation).build();
-  validatePrepared(transaction, deployment, checkout.terms, action);
+  validatePrepared(transaction, deployment, event, action);
+  if (BigInt(transaction.fee) > 10_000_000n) throw new PreflightError('The simulated fee exceeds the 1 XLM safety limit.');
 
-  const entry = entries[0]?.val;
-  if (entry?.type !== 'account') throw new PreflightError('This wallet has no funded Testnet XLM account.');
-  const balance = entry.value;
   const extension = balance.ext.type === 'v1' ? balance.ext.value : undefined;
   const sponsorship = extension?.ext.type === 'v2' ? extension.ext.value : undefined;
   const reserveUnits = 2 + balance.numSubEntries + (sponsorship?.numSponsoring ?? 0) - (sponsorship?.numSponsored ?? 0);

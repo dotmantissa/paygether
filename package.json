@@ -7,14 +7,14 @@
   "engines": { "node": "24.24.0" },
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
-    "demo": "npm run dev --workspace @paygether/web",
+    "dev": "npm run dev --workspace @paygether/web",
     "build": "npm run build --workspace @paygether/web",
     "build:contract": "stellar contract build --locked --package paygether-cohort",
     "test": "node --test",
     "typecheck": "tsc --noEmit",
-    "demo:fixture": "npm run build:contract && node scripts/testnet.ts fixture",
-    "demo:proof": "npm run build:contract && node scripts/testnet.ts proof",
-    "demo:verify": "node scripts/testnet.ts verify"
+    "deploy:testnet": "npm run build:contract && node scripts/testnet.ts deploy",
+    "verify:testnet": "node scripts/testnet.ts verify",
+    "test:testnet": "npm run build:contract && node scripts/testnet.ts proof"
   },
   "dependencies": {
     "@paygether/checkout": "0.1.0",
