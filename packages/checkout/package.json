@@ -1,0 +1,14 @@
+{
+  "name": "@paygether/checkout",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/stellar.ts",
+    "./transactions": "./src/transactions.ts",
+    "./receipt": "./src/receipt.ts"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.5.0"
+  }
+}

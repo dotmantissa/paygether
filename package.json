@@ -1,0 +1,25 @@
+{
+  "name": "paygether",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@11.13.0",
+  "engines": { "node": "24.24.0" },
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "build:contract": "stellar contract build --locked --package paygether-cohort",
+    "test": "node --test",
+    "typecheck": "tsc --noEmit",
+    "demo:fixture": "npm run build:contract && node scripts/testnet.ts fixture",
+    "demo:proof": "npm run build:contract && node scripts/testnet.ts proof",
+    "demo:verify": "node scripts/testnet.ts verify"
+  },
+  "dependencies": {
+    "@paygether/checkout": "0.1.0",
+    "@stellar/stellar-sdk": "17.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  }
+}
