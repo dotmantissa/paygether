@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#251d3c">
+    <meta name="description" content="Invite-only workshop checkout on Stellar Testnet.">
+    <title>PayGETHER — Workshop checkout</title>
+  </head>
+  <body>
+    <a class="skip" href="#checkout">Skip to checkout</a>
+    <header class="masthead">
+      <div class="wrap header-row">
+        <a class="wordmark" href="/">Pay<strong>GETHER</strong></a>
+        <div class="header-actions">
+          <span class="network">Stellar Testnet</span>
+          <button type="button" id="connect" class="wallet" hidden>Connect Varial</button>
+        </div>
+      </div>
+    </header>
+    <main id="checkout" class="wrap">
+      <nav id="offers" aria-label="Known Testnet checkouts" hidden></nav>
+      <section class="intro" aria-labelledby="title">
+        <h1 id="title">Workshop checkout</h1>
+        <p>Three seats are paid together, or no seat fees move.</p>
+        <div id="stage" class="stage" aria-live="polite">Reading Testnet…</div>
+      </section>
+      <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+      <section id="pending" class="pending" aria-label="Pending transaction" hidden></section>
+      <div class="layout">
+        <div class="primary">
+          <section id="panel" class="panel" aria-label="Checkout actions" aria-busy="true">
+            <h2>Checking the offer</h2>
+            <p>Reading the contract and verified Testnet asset.</p>
+          </section>
+          <section id="receipt" class="panel receipt" aria-labelledby="receipt-title" hidden></section>
+        </div>
+        <aside id="terms" class="terms" aria-labelledby="terms-title" hidden></aside>
+      </div>
+    </main>
+    <footer class="wrap footer">Testnet only. Test USDC has no monetary value. Network fees are separate from seat fees.</footer>
+    <dialog id="review" aria-labelledby="review-title">
+      <h2 id="review-title">Review transaction</h2>
+      <div id="review-details"></div>
+      <div class="buttons">
+        <button type="button" id="cancel-review" class="secondary" autofocus>Cancel</button>
+        <button type="button" id="sign">Sign in Varial</button>
+      </div>
+    </dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

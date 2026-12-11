@@ -7,6 +7,8 @@
   "engines": { "node": "24.24.0" },
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
+    "demo": "npm run dev --workspace @paygether/web",
+    "build": "npm run build --workspace @paygether/web",
     "build:contract": "stellar contract build --locked --package paygether-cohort",
     "test": "node --test",
     "typecheck": "tsc --noEmit",
